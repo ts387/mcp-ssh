@@ -260,6 +260,27 @@ Host test
       const hosts = await parser.parseKnownHosts();
       expect(hosts).toEqual(['host1']);
     });
+
+    // Comment, marker and hashed lines name no connectable host. They used to
+    // come back as '#', '@cert-authority' and '|1|…' — and '@cert-authority'
+    // even passes the hostAlias whitelist.
+    it('should skip comments, @marker lines and hashed entries', async () => {
+      readFile.mockResolvedValue(
+        '# a comment\n' +
+        '@cert-authority *.example.com ssh-ed25519 key\n' +
+        '@revoked host9 ssh-rsa key\n' +
+        '|1|c2FsdA==|aGFzaA== ssh-ed25519 key\n' +
+        '  host1 ssh-rsa key\n'
+      );
+      const hosts = await parser.parseKnownHosts();
+      expect(hosts).toEqual(['host1']);
+    });
+
+    it('should split fields on tabs as well as spaces', async () => {
+      readFile.mockResolvedValue('host1\tssh-rsa key\nhost2  ssh-rsa key\n');
+      const hosts = await parser.parseKnownHosts();
+      expect(hosts).toEqual(['host1', 'host2']);
+    });
   });
 
   // Unix permission bits have no meaning on Windows, so checkFilePermissions is

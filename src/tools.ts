@@ -13,6 +13,14 @@ const HOST_ALIAS_PROPERTY = {
   description: 'Alias or hostname of the SSH host',
 } as const;
 
+const LOCAL_PATH_DESCRIPTION =
+  'Absolute local path, or one starting with ~/. Relative paths are refused.';
+
+const TRANSFER_TIMEOUT_PROPERTY = {
+  type: 'number',
+  description: 'Transfer timeout in milliseconds (default: 300000, max: 3600000)',
+} as const;
+
 export const TOOL_DEFINITIONS = [
   {
     name: 'listKnownHosts',
@@ -23,7 +31,8 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'runRemoteCommand',
     description:
-      'Executes a shell command on an SSH host. For long-running commands, increase the timeout parameter.',
+      'Executes a shell command on an SSH host. For long-running commands, increase the timeout parameter. ' +
+      'A timeout stops the local ssh client only: the command may keep running on the remote host.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -62,8 +71,9 @@ export const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         hostAlias: HOST_ALIAS_PROPERTY,
-        localPath: { type: 'string', description: 'Path to the local file' },
+        localPath: { type: 'string', description: LOCAL_PATH_DESCRIPTION },
         remotePath: { type: 'string', description: 'Path on the remote host' },
+        timeout: TRANSFER_TIMEOUT_PROPERTY,
       },
       required: ['hostAlias', 'localPath', 'remotePath'],
     },
@@ -76,7 +86,8 @@ export const TOOL_DEFINITIONS = [
       properties: {
         hostAlias: HOST_ALIAS_PROPERTY,
         remotePath: { type: 'string', description: 'Path on the remote host' },
-        localPath: { type: 'string', description: 'Path to the local destination' },
+        localPath: { type: 'string', description: LOCAL_PATH_DESCRIPTION },
+        timeout: TRANSFER_TIMEOUT_PROPERTY,
       },
       required: ['hostAlias', 'remotePath', 'localPath'],
     },
@@ -92,6 +103,10 @@ export const TOOL_DEFINITIONS = [
           type: 'array',
           items: { type: 'string' },
           description: 'List of shell commands to execute',
+        },
+        timeout: {
+          type: 'number',
+          description: 'Timeout for each command in milliseconds (default: 120000, max: 300000)',
         },
       },
       required: ['hostAlias', 'commands'],
@@ -112,6 +127,16 @@ type ToolArgs = Record<string, unknown>;
 
 const DEFAULT_COMMAND_TIMEOUT = 120000; // 2 min
 const MAX_COMMAND_TIMEOUT = 300000; // 5 min
+const DEFAULT_TRANSFER_TIMEOUT = 300000; // 5 min
+const MAX_TRANSFER_TIMEOUT = 3600000; // 1 h
+
+/**
+ * Falsy (absent, 0) falls back to the default; `??` would let 0 through and ask
+ * for a zero-millisecond timeout. Anything above the ceiling is capped.
+ */
+function clampTimeout(requested: unknown, fallback: number, max: number): number {
+  return Math.min((requested as number | undefined) || fallback, max);
+}
 
 function asText(payload: unknown): ToolResponse {
   return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] };
@@ -145,13 +170,7 @@ export async function callTool(
       }
 
       case 'runRemoteCommand': {
-        // Falsy (absent, 0) falls back to the default; `??` would let 0 through
-        // and ask ssh for a zero-millisecond timeout.
-        const requested = a['timeout'] as number | undefined;
-        const timeout = Math.min(
-          requested ? requested : DEFAULT_COMMAND_TIMEOUT,
-          MAX_COMMAND_TIMEOUT,
-        );
+        const timeout = clampTimeout(a['timeout'], DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT);
         return asText(
           await sshClient.runRemoteCommand(a['hostAlias'] as string, a['command'] as string, {
             timeout,
@@ -165,27 +184,33 @@ export async function callTool(
       case 'checkConnectivity':
         return asText(await sshClient.checkConnectivity(a['hostAlias'] as string));
 
-      case 'uploadFile': {
-        const success = await sshClient.uploadFile(
-          a['hostAlias'] as string,
-          a['localPath'] as string,
-          a['remotePath'] as string,
+      case 'uploadFile':
+        return asText(
+          await sshClient.uploadFile(
+            a['hostAlias'] as string,
+            a['localPath'] as string,
+            a['remotePath'] as string,
+            { timeout: clampTimeout(a['timeout'], DEFAULT_TRANSFER_TIMEOUT, MAX_TRANSFER_TIMEOUT) },
+          ),
         );
-        return asText({ success });
-      }
 
-      case 'downloadFile': {
-        const success = await sshClient.downloadFile(
-          a['hostAlias'] as string,
-          a['remotePath'] as string,
-          a['localPath'] as string,
+      case 'downloadFile':
+        return asText(
+          await sshClient.downloadFile(
+            a['hostAlias'] as string,
+            a['remotePath'] as string,
+            a['localPath'] as string,
+            { timeout: clampTimeout(a['timeout'], DEFAULT_TRANSFER_TIMEOUT, MAX_TRANSFER_TIMEOUT) },
+          ),
         );
-        return asText({ success });
-      }
 
       case 'runCommandBatch':
+        // Previously no timeout was passed at all, so every command in a batch
+        // got SSHClient's 30 s fallback instead of the 2 min a single command gets.
         return asText(
-          await sshClient.runCommandBatch(a['hostAlias'] as string, a['commands'] as string[]),
+          await sshClient.runCommandBatch(a['hostAlias'] as string, a['commands'] as string[], {
+            timeout: clampTimeout(a['timeout'], DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT),
+          }),
         );
 
       default:

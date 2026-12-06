@@ -25,6 +25,7 @@ vi.mock('node:fs/promises', async () => {
 });
 
 import { SSHClient, SSH_BIN, SCP_BIN } from './server.js';
+import { hostMatchesAlias } from './config-values.js';
 import {
   readFile,
   stat,
@@ -469,7 +470,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.uploadFile('test', '/local/file', '/remote/file');
-      expect(result).toBe(true);
+      expect(result.success).toBe(true);
       expect(client._execFileAsync).toHaveBeenCalledWith(
         SCP_BIN,
         ['-o', 'StrictHostKeyChecking=accept-new', '--', '/local/file', '[test]:/remote/file'],
@@ -481,7 +482,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync({ error: new Error('scp failed') });
 
       const result = await client.uploadFile('test', '/local/file', '/remote/file');
-      expect(result).toBe(false);
+      expect(result.success).toBe(false);
     });
 
     it('should pass password env when available', async () => {
@@ -501,7 +502,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.uploadFile('-oProxyCommand=touch /tmp/pwned', '/local/file', '/remote/file');
-      expect(result).toBe(false);
+      expect(result.success).toBe(false);
       expect(client._execFileAsync).not.toHaveBeenCalled();
     });
 
@@ -512,7 +513,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.uploadFile('unknown.example.com', '/local/file', '/remote/file');
-      expect(result).toBe(false);
+      expect(result.success).toBe(false);
       expect(client._execFileAsync).not.toHaveBeenCalled();
     });
   });
@@ -526,7 +527,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.downloadFile('test', '/remote/file', '/local/file');
-      expect(result).toBe(true);
+      expect(result.success).toBe(true);
       expect(client._execFileAsync).toHaveBeenCalledWith(
         SCP_BIN,
         ['-o', 'StrictHostKeyChecking=accept-new', '--', '[test]:/remote/file', '/local/file'],
@@ -538,14 +539,14 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync({ error: new Error('scp failed') });
 
       const result = await client.downloadFile('test', '/remote/file', '/local/file');
-      expect(result).toBe(false);
+      expect(result.success).toBe(false);
     });
 
     it('should reject hostAlias starting with - to block ProxyCommand injection', async () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.downloadFile('-oProxyCommand=touch /tmp/pwned', '/remote/file', '/local/file');
-      expect(result).toBe(false);
+      expect(result.success).toBe(false);
       expect(client._execFileAsync).not.toHaveBeenCalled();
     });
 
@@ -556,7 +557,7 @@ describe('SSHClient', () => {
       client._execFileAsync = createMockExecFileAsync();
 
       const result = await client.downloadFile('10.0.0.1', '/remote/file', '/local/file');
-      expect(result).toBe(true);
+      expect(result.success).toBe(true);
       expect(client._execFileAsync).toHaveBeenCalled();
     });
   });
@@ -737,6 +738,16 @@ describe('hostMatchesAlias against known_hosts entries', () => {
     const result = await client.runRemoteCommand('10.0.0.2', 'uptime');
     expect(result.code).toBe(0);
   });
+
+  // This guard used to be reached only by accident: a known_hosts line with
+  // leading whitespace parsed to an empty host name. Lines are trimmed now, so
+  // pin the guard directly.
+  it('should never match an empty or missing alias', () => {
+    const host = { hostname: '', alias: '' };
+    expect(hostMatchesAlias(host, '')).toBe(false);
+    expect(hostMatchesAlias(host, undefined)).toBe(false);
+    expect(hostMatchesAlias(undefined, 'x')).toBe(false);
+  });
 });
 
 
@@ -808,7 +819,7 @@ describe('password env on the scp paths', () => {
 
     const result = await client.downloadFile('mail', '/remote/file', '/local/file');
 
-    expect(result).toBe(true);
+    expect(result.success).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalledWith(
       SCP_BIN,
       expect.any(Array),
@@ -905,19 +916,33 @@ describe('remote command exit codes', () => {
     readFile.mockResolvedValue(`Host test\n    HostName 1.2.3.4\n`);
   });
 
-  it('should report code 0 when the process closes with a null code', async () => {
-    // ssh killed by a signal exits with a null code and no timeout involved.
-    client._spawn = vi.fn(() => {
+  function spawnClosingWith(...closeArgs: unknown[]) {
+    return vi.fn(() => {
       const child = new EventEmitter() as MockChild;
       child.stdout = new EventEmitter();
       child.stderr = new EventEmitter();
       child.kill = vi.fn();
-      setTimeout(() => child.emit('close', null), 5);
+      setTimeout(() => child.emit('close', ...closeArgs), 5);
       return child;
     });
+  }
+
+  // ssh killed by a signal closes with a null code and no timeout involved.
+  // That used to be reported as code 0 — success — which it is not.
+  it('should report a signal death as 128 + signal number, not success', async () => {
+    client._spawn = spawnClosingWith(null, 'SIGKILL');
 
     const result = await client.runRemoteCommand('test', 'whatever');
-    expect(result.code).toBe(0);
+    expect(result.code).toBe(137);
+    expect(result.stderr).toContain('ssh was terminated by SIGKILL');
+  });
+
+  it('should still report failure when no signal name is given', async () => {
+    client._spawn = spawnClosingWith(null);
+
+    const result = await client.runRemoteCommand('test', 'whatever');
+    expect(result.code).toBe(128);
+    expect(result.stderr).toContain('ssh was terminated by a signal');
   });
 });
 
@@ -983,7 +1008,7 @@ describe('localPath must not be an scp remote spec', () => {
   it.each(remoteSpecs)('should refuse downloadFile with %s', async (_label, localPath) => {
     const result = await client.downloadFile('test', '/etc/passwd', localPath);
 
-    expect(result).toBe(false);
+    expect(result.success).toBe(false);
     // The exploit is only prevented if scp is never invoked at all.
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
@@ -991,25 +1016,22 @@ describe('localPath must not be an scp remote spec', () => {
   it.each(remoteSpecs)('should refuse uploadFile with %s', async (_label, localPath) => {
     const result = await client.uploadFile('test', localPath, '/tmp/dest');
 
-    expect(result).toBe(false);
+    expect(result.success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it('should refuse an empty localPath', async () => {
-    expect(await client.downloadFile('test', '/etc/passwd', '')).toBe(false);
+    expect((await client.downloadFile('test', '/etc/passwd', '')).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it.each([
     ['an absolute path', '/tmp/dest.txt'],
-    ['a relative path', 'dest.txt'],
     ['a path containing a colon after a separator', '/tmp/weird:name.txt'],
-    ['a relative path below a directory', './out/dest:1.txt'],
-    ['a home-relative path', '~/dest.txt'],
   ])('should still allow %s', async (_label, localPath) => {
     const result = await client.downloadFile('test', '/etc/passwd', localPath);
 
-    expect(result).toBe(true);
+    expect(result.success).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalledWith(
       SCP_BIN,
       ['-o', 'StrictHostKeyChecking=accept-new', '--', '[test]:/etc/passwd', localPath],
@@ -1034,37 +1056,37 @@ describe('localPath validation across platforms', () => {
 
   it('should accept a Windows drive path on Windows', async () => {
     const client = await clientOn('win32');
-    expect(await client.downloadFile('test', '/etc/passwd', 'C:\\Users\\me\\out.txt')).toBe(true);
+    expect((await client.downloadFile('test', '/etc/passwd', 'C:\\Users\\me\\out.txt')).success).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalled();
   });
 
   it('should accept a UNC path on Windows', async () => {
     const client = await clientOn('win32');
-    expect(await client.downloadFile('test', '/etc/passwd', '\\\\server\\share\\out.txt')).toBe(true);
+    expect((await client.downloadFile('test', '/etc/passwd', '\\\\server\\share\\out.txt')).success).toBe(true);
   });
 
   it('should still refuse a remote spec on Windows', async () => {
     const client = await clientOn('win32');
-    expect(
-      await client.downloadFile('test', '/etc/passwd', 'scp://attacker@evil.example//tmp/x')
-    ).toBe(false);
+    expect((await client.downloadFile('test', '/etc/passwd', 'scp://attacker@evil.example//tmp/x')).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it('should refuse a Windows drive path on POSIX, where scp reads it as a host', async () => {
     const client = await clientOn('linux');
-    expect(await client.downloadFile('test', '/etc/passwd', 'C:\\Users\\me\\out.txt')).toBe(false);
+    expect((await client.downloadFile('test', '/etc/passwd', 'C:\\Users\\me\\out.txt')).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it('should treat a backslash as a separator only on Windows', async () => {
-    // "dir\file:name" — on Windows the backslash makes it a path; on POSIX the
-    // backslash is an ordinary character, so scp would see host "dir\file".
+    // "\\server\dir\file:name" — on Windows the backslash makes it a path; on
+    // POSIX the backslash is an ordinary character, so scp would see a host.
+    // (UNC rather than "dir\file:name", because relative paths are now refused.)
+    const unc = '\\\\server\\dir\\file:name.txt';
     const onWindows = await clientOn('win32');
-    expect(await onWindows.downloadFile('test', '/etc/passwd', 'dir\\file:name.txt')).toBe(true);
+    expect((await onWindows.downloadFile('test', '/etc/passwd', unc)).success).toBe(true);
 
     const onPosix = await clientOn('linux');
-    expect(await onPosix.downloadFile('test', '/etc/passwd', 'dir\\file:name.txt')).toBe(false);
+    expect((await onPosix.downloadFile('test', '/etc/passwd', unc)).success).toBe(false);
   });
 });
 
@@ -1100,21 +1122,21 @@ describe('localPath must not target the SSH configuration directory', () => {
   ])('should refuse downloadFile writing over %s', async (_label, localPath) => {
     const result = await client.downloadFile('test', '/tmp/payload', localPath);
 
-    expect(result).toBe(false);
+    expect(result.success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it('should refuse a traversal path that lands in ~/.ssh', async () => {
     const traversal = join(sshDir, 'subdir', '..', 'config');
 
-    expect(await client.downloadFile('test', '/tmp/payload', traversal)).toBe(false);
+    expect((await client.downloadFile('test', '/tmp/payload', traversal)).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
   it('should refuse a relative path that resolves into ~/.ssh', async () => {
     const relPath = relative(process.cwd(), join(sshDir, 'config'));
 
-    expect(await client.downloadFile('test', '/tmp/payload', relPath)).toBe(false);
+    expect((await client.downloadFile('test', '/tmp/payload', relPath)).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
@@ -1124,12 +1146,12 @@ describe('localPath must not target the SSH configuration directory', () => {
   // stay readable by design (see the threat model) — and would break the
   // legitimate case of backing up one's own config to a configured host.
   it('should still allow uploadFile to read from ~/.ssh', async () => {
-    expect(await client.uploadFile('test', join(sshDir, 'config'), '/backup/cfg')).toBe(true);
+    expect((await client.uploadFile('test', join(sshDir, 'config'), '/backup/cfg')).success).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalled();
   });
 
-  it('should refuse a tilde path, which is never expanded without a shell', async () => {
-    expect(await client.downloadFile('test', '/tmp/payload', '~/.ssh/config')).toBe(false);
+  it('should refuse a tilde path that expands into ~/.ssh', async () => {
+    expect((await client.downloadFile('test', '/tmp/payload', '~/.ssh/config')).success).toBe(false);
     expect(client._execFileAsync).not.toHaveBeenCalled();
   });
 
@@ -1139,11 +1161,11 @@ describe('localPath must not target the SSH configuration directory', () => {
     const upper = join(homedir(), '.SSH', 'config');
     const expected = process.platform === 'linux';  // case-sensitive FS: a real other dir
 
-    expect(await client.downloadFile('test', '/tmp/payload', upper)).toBe(expected);
+    expect((await client.downloadFile('test', '/tmp/payload', upper)).success).toBe(expected);
   });
 
   it('should refuse the ssh directory itself as a destination', async () => {
-    expect(await client.downloadFile('test', '/tmp/payload', sshDir)).toBe(false);
+    expect((await client.downloadFile('test', '/tmp/payload', sshDir)).success).toBe(false);
   });
 
   // Deliberately points at a file that need not exist: on a fresh machine
@@ -1159,7 +1181,7 @@ describe('localPath must not target the SSH configuration directory', () => {
       return;  // no symlink privilege (Windows CI) — nothing to assert
     }
     try {
-      expect(await client.downloadFile('test', '/tmp/payload', link)).toBe(false);
+      expect((await client.downloadFile('test', '/tmp/payload', link)).success).toBe(false);
       expect(client._execFileAsync).not.toHaveBeenCalled();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1168,11 +1190,11 @@ describe('localPath must not target the SSH configuration directory', () => {
 
   it('should still allow paths merely containing .ssh as a substring', async () => {
     // /tmp/.sshfoo and ~/.ssh-backup are not the SSH directory.
-    expect(await client.downloadFile('test', '/remote', '/tmp/.sshfoo/x')).toBe(true);
+    expect((await client.downloadFile('test', '/remote', '/tmp/.sshfoo/x')).success).toBe(true);
   });
 
   it('should still allow ordinary destinations', async () => {
-    expect(await client.downloadFile('test', '/remote', '/tmp/out.txt')).toBe(true);
+    expect((await client.downloadFile('test', '/remote', '/tmp/out.txt')).success).toBe(true);
     expect(client._execFileAsync).toHaveBeenCalled();
   });
 });
@@ -1301,7 +1323,7 @@ describe('SSH directory guard across filesystem semantics', () => {
   ])('should block the SSH directory under %s', async (_label, platform) => {
     const client = await clientOn(platform);
 
-    expect(await client.downloadFile('test', '/remote', join(homedir(), '.ssh', 'config'))).toBe(false);
+    expect((await client.downloadFile('test', '/remote', join(homedir(), '.ssh', 'config'))).success).toBe(false);
   });
 
   it('should not hang on a symlink loop', async () => {
@@ -1320,7 +1342,7 @@ describe('SSH directory guard across filesystem semantics', () => {
       // The point is that the hop cap makes this terminate at all. Whether the
       // unresolvable path is then accepted is platform detail (Windows models
       // links differently), so assert termination, not the verdict.
-      await expect(client.downloadFile('test', '/remote', a)).resolves.toBeTypeOf('boolean');
+      await expect(client.downloadFile('test', '/remote', a)).resolves.toHaveProperty('success');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1330,6 +1352,174 @@ describe('SSH directory guard across filesystem semantics', () => {
     // Exercises the fall-through in the prefix walk: nothing on the path resolves.
     const client = await clientOn('linux');
 
-    expect(await client.downloadFile('test', '/remote', '/no-such-top-level-xyz/a/b.txt')).toBe(true);
+    expect((await client.downloadFile('test', '/remote', '/no-such-top-level-xyz/a/b.txt')).success).toBe(true);
+  });
+});
+
+// =============================================================================
+// Behaviour fixes: timeouts, local paths, transfer errors, output decoding
+// =============================================================================
+
+describe('runRemoteCommand timeout message', () => {
+  // Killing the local ssh client is not guaranteed to stop the remote command,
+  // so the result must not read as "stopped".
+  it('should say the remote command may still be running', async () => {
+    const client = new SSHClient() as unknown as TestClient;
+    vi.clearAllMocks();
+    readFile.mockResolvedValue(`Host test\n    HostName 1.2.3.4\n`);
+    client._spawn = createMockSpawn({ code: 0 });
+    // createMockSpawn closes after 5 ms; a 1 ms timeout fires first.
+    const result = await client.runRemoteCommand('test', 'sleep 999', { timeout: 1 });
+
+    expect(result.code).toBe(124);
+    expect(result.stderr).toContain('may still be running on the remote host');
+  });
+});
+
+describe('output decoding', () => {
+  it('should not corrupt a multi-byte character split across chunks', async () => {
+    const client = new SSHClient() as unknown as TestClient;
+    vi.clearAllMocks();
+    readFile.mockResolvedValue(`Host test\n    HostName 1.2.3.4\n`);
+    const bytes = Buffer.from('Ångström µm\n');   // Å is two bytes: c3 85
+    client._spawn = vi.fn(() => {
+      const child = new EventEmitter() as MockChild;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = vi.fn();
+      setTimeout(() => {
+        child.stdout.emit('data', bytes.subarray(0, 1));   // first half of Å
+        child.stdout.emit('data', bytes.subarray(1));
+        child.emit('close', 0);
+      }, 5);
+      return child;
+    });
+
+    const result = await client.runRemoteCommand('test', 'cat file');
+    expect(result.stdout).toBe('Ångström µm\n');
+  });
+});
+
+describe('runCommandBatch timeout', () => {
+  it('should pass the per-command timeout to every command', async () => {
+    const client = new SSHClient() as unknown as TestClient;
+    const spy = vi.spyOn(client, 'runRemoteCommand')
+      .mockResolvedValue({ stdout: '', stderr: '', code: 0 });
+
+    await client.runCommandBatch('test', ['a', 'b'], { timeout: 120000 });
+
+    expect(spy).toHaveBeenNthCalledWith(1, 'test', 'a', { timeout: 120000 });
+    expect(spy).toHaveBeenNthCalledWith(2, 'test', 'b', { timeout: 120000 });
+  });
+});
+
+describe('local path resolution for scp', () => {
+  let client: TestClient;
+
+  beforeEach(() => {
+    client = new SSHClient() as unknown as TestClient;
+    vi.clearAllMocks();
+    readFile.mockResolvedValue(`Host test\n    HostName 1.2.3.4\n`);
+    client._execFileAsync = createMockExecFileAsync();
+  });
+
+  // scp runs without a shell and never expands '~', so '~/x' used to create a
+  // directory literally named '~' in the server's working directory.
+  it('should expand a leading ~ before handing the path to scp', async () => {
+    const result = await client.downloadFile('test', '/remote/f', '~/dest.txt');
+
+    expect(result.success).toBe(true);
+    expect(client._execFileAsync).toHaveBeenCalledWith(
+      SCP_BIN,
+      ['-o', 'StrictHostKeyChecking=accept-new', '--', '[test]:/remote/f', join(homedir(), 'dest.txt')],
+      expect.any(Object)
+    );
+  });
+
+  it('should expand ~ for uploads too', async () => {
+    await client.uploadFile('test', '~/src.txt', '/remote/f');
+
+    expect(client._execFileAsync.mock.calls[0][1][3]).toBe(join(homedir(), 'src.txt'));
+  });
+
+  it.each([
+    ['a bare file name', 'dest.txt'],
+    ['a ./ path', './out/dest:1.txt'],
+    ['a ../ path', '../dest.txt'],
+    ['another user\'s home', '~root/dest.txt'],
+  ])('should refuse %s, which would resolve against the server\'s working directory', async (_label, p) => {
+    const down = await client.downloadFile('test', '/remote/f', p);
+    const up = await client.uploadFile('test', p, '/remote/f');
+
+    expect(down).toEqual({ success: false, error: expect.stringContaining('is relative') });
+    expect(up.success).toBe(false);
+    expect(client._execFileAsync).not.toHaveBeenCalled();
+  });
+});
+
+describe('scp timeouts and error reporting', () => {
+  let client: TestClient;
+
+  beforeEach(() => {
+    client = new SSHClient() as unknown as TestClient;
+    vi.clearAllMocks();
+    readFile.mockResolvedValue(`Host test\n    HostName 1.2.3.4\n`);
+  });
+
+  function execError(props: Record<string, unknown>): Error {
+    return Object.assign(new Error('Command failed: scp -o … -- [test]:/r /l'), props);
+  }
+
+  it('should default the scp timeout to 5 minutes', async () => {
+    client._execFileAsync = createMockExecFileAsync();
+    await client.downloadFile('test', '/r', '/tmp/l');
+
+    expect(client._execFileAsync.mock.calls[0][2].timeout).toBe(300000);
+  });
+
+  it('should pass a caller-supplied scp timeout through', async () => {
+    client._execFileAsync = createMockExecFileAsync();
+    await client.uploadFile('test', '/tmp/l', '/r', { timeout: 900000 });
+
+    expect(client._execFileAsync.mock.calls[0][2].timeout).toBe(900000);
+  });
+
+  it('should say when scp was stopped by the timeout', async () => {
+    client._execFileAsync = createMockExecFileAsync({
+      error: execError({ killed: true, signal: 'SIGTERM', stderr: '' }),
+    });
+
+    const result = await client.downloadFile('test', '/r', '/tmp/l', { timeout: 60000 });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('scp timed out after 60 s');
+    expect(result.error).toContain('partial file');
+  });
+
+  it('should return scp\'s own stderr rather than the command line', async () => {
+    client._execFileAsync = createMockExecFileAsync({
+      error: execError({ killed: false, stderr: 'scp: /r: No such file or directory\n' }),
+    });
+
+    const result = await client.downloadFile('test', '/r', '/tmp/l');
+    expect(result).toEqual({ success: false, error: 'scp: /r: No such file or directory' });
+  });
+
+  it('should fall back to the error message when stderr is empty', async () => {
+    client._execFileAsync = createMockExecFileAsync({ error: execError({ stderr: '  ' }) });
+
+    const result = await client.downloadFile('test', '/r', '/tmp/l');
+    expect(result.error).toContain('Command failed');
+  });
+
+  it('should report a validation failure as the error', async () => {
+    const result = await client.downloadFile('test', '/r', 'scp://evil.example//x');
+    expect(result.error).toContain('not an scp remote spec');
+  });
+
+  it('should stringify a non-Error rejection', async () => {
+    client._execFileAsync = vi.fn(() => Promise.reject('plain string')) as never;
+
+    const result = await client.downloadFile('test', '/r', '/tmp/l');
+    expect(result).toEqual({ success: false, error: 'plain string' });
   });
 });

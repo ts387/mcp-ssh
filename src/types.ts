@@ -43,6 +43,12 @@ export interface CommandResult {
   code: number;
 }
 
+/** Result of uploadFile/downloadFile. `error` is set only when `success` is false. */
+export interface TransferResult {
+  success: boolean;
+  error?: string;
+}
+
 /** Result of runCommandBatch. */
 export interface BatchResult {
   results: CommandResult[];

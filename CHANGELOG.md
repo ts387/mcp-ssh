@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **`runCommandBatch` gave each command 30 s instead of 2 min.** The dispatcher passed no timeout, so every command fell back to `SSHClient`'s internal 30 s default. It now takes a `timeout` argument with the same default (120 s) and cap (300 s) as `runRemoteCommand`.
+- **File transfers were cut off at a fixed 60 s, with no reason given.** `uploadFile`/`downloadFile` now take a `timeout` (default 5 min, max 1 h) and return `{ success, error }`: on failure, `error` carries scp's own message, or says the transfer timed out and may have left a partial file. Previously the tool returned a bare `{ success: false }` and the cause went only to the debug log.
+- **`~` in `localPath` was never expanded.** scp runs without a shell, so `~/Downloads/x` was taken literally (the SSH-directory guard expanded it, scp did not). A leading `~` is now expanded before scp sees the path, so the guard checks exactly the path scp receives.
+- **A command whose ssh process died from a signal was reported as success** (exit code `0`). It is now reported as `128 + signal number` with a note in `stderr`.
+- **Multi-byte UTF-8 characters split across output chunks were corrupted** into two U+FFFD. Output is now decoded with a `StringDecoder`.
+- **`known_hosts` parsing** no longer turns comment lines, `@cert-authority`/`@revoked` marker lines or hashed (`|1|…`) entries into host names, and splits fields on any whitespace, not only a single space.
+
+### Changed
+- **Relative `localPath` values are refused.** They resolved against the MCP server's working directory, which the user does not choose (Claude Desktop starts servers in `/`). Use an absolute path or one starting with `~/`. This reverses a behaviour previously pinned by the test suite.
+- The `runRemoteCommand` timeout message now says the remote command may still be running: stopping the local ssh client is not guaranteed to stop it on the server.
+
 ## [1.3.9] - 2026-08-10
 
 ### Changed

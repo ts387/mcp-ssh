@@ -53,8 +53,8 @@ describe('MCP Server Handlers', () => {
     clientSpies = [
       vi.spyOn(SSHClient.prototype, 'runRemoteCommand')
         .mockResolvedValue({ stdout: 'connected', stderr: '', code: 0 }),
-      vi.spyOn(SSHClient.prototype, 'uploadFile').mockResolvedValue(true),
-      vi.spyOn(SSHClient.prototype, 'downloadFile').mockResolvedValue(true),
+      vi.spyOn(SSHClient.prototype, 'uploadFile').mockResolvedValue({ success: true }),
+      vi.spyOn(SSHClient.prototype, 'downloadFile').mockResolvedValue({ success: true }),
     ];
 
     // Capture the request handlers that main() registers
@@ -176,6 +176,57 @@ describe('MCP Server Handlers', () => {
       });
 
       expect(spy).toHaveBeenCalledWith('test', 'echo hi', { timeout: 120000 });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['uploadFile', { localPath: '/tmp/a', remotePath: '/tmp/b' }, ['test', '/tmp/a', '/tmp/b']],
+    ['downloadFile', { remotePath: '/tmp/b', localPath: '/tmp/a' }, ['test', '/tmp/b', '/tmp/a']],
+  ])('should default the %s timeout to 300000ms and cap it at 3600000ms', async (name, args, callArgs) => {
+    const spy = vi.mocked(SSHClient.prototype[name as 'uploadFile']);
+    spy.mockClear();
+
+    await handlers.callTool({ params: { name, arguments: { hostAlias: 'test', ...args } } });
+    expect(spy).toHaveBeenLastCalledWith(...callArgs, { timeout: 300000 });
+
+    await handlers.callTool({
+      params: { name, arguments: { hostAlias: 'test', ...args, timeout: 99999999 } },
+    });
+    expect(spy).toHaveBeenLastCalledWith(...callArgs, { timeout: 3600000 });
+  });
+
+  it('should return the scp error text from a failed transfer', async () => {
+    vi.mocked(SSHClient.prototype.downloadFile)
+      .mockResolvedValueOnce({ success: false, error: 'scp: /tmp/b: No such file or directory' });
+
+    const result = await handlers.callTool({
+      params: { name: 'downloadFile', arguments: { hostAlias: 'test', remotePath: '/tmp/b', localPath: '/tmp/a' } },
+    });
+
+    expect(JSON.parse(result.content[0].text)).toEqual({
+      success: false,
+      error: 'scp: /tmp/b: No such file or directory',
+    });
+  });
+
+  // Each command in a batch used to get SSHClient's 30 s fallback, because the
+  // dispatcher passed no timeout at all.
+  it('should give runCommandBatch the same per-command timeout as runRemoteCommand', async () => {
+    const spy = vi.spyOn(SSHClient.prototype, 'runCommandBatch')
+      .mockResolvedValue({ results: [], success: true });
+
+    try {
+      await handlers.callTool({
+        params: { name: 'runCommandBatch', arguments: { hostAlias: 'test', commands: ['a'] } },
+      });
+      expect(spy).toHaveBeenLastCalledWith('test', ['a'], { timeout: 120000 });
+
+      await handlers.callTool({
+        params: { name: 'runCommandBatch', arguments: { hostAlias: 'test', commands: ['a'], timeout: 999999 } },
+      });
+      expect(spy).toHaveBeenLastCalledWith('test', ['a'], { timeout: 300000 });
     } finally {
       spy.mockRestore();
     }

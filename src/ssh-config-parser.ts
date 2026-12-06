@@ -210,11 +210,15 @@ export class SSHConfigParser {
       const content = await readFile(this.knownHostsPath, 'utf-8');
       return content
         .split('\n')
-        .filter(line => line.trim() !== '')
-        // Format: hostname[,hostname2...] key-type public-key
-        // Both splits are guaranteed to yield at least one element, so the
-        // assertions cannot fail — a `?? ''` fallback here would be dead code.
-        .map(line => line.split(' ')[0]!.split(',')[0]!);
+        .map(line => line.trim())
+        // Skip blanks and comments, `@cert-authority`/`@revoked` marker lines
+        // (their first field is the marker, not a host) and hashed entries
+        // (`|1|salt|hash`, which name no host that could be listed or matched).
+        .filter(line => line !== '' && !/^[#@|]/.test(line))
+        // Format: hostname[,hostname2...] key-type public-key, separated by any
+        // whitespace. Both splits are guaranteed to yield at least one element,
+        // so the assertions cannot fail — a `?? ''` fallback would be dead code.
+        .map(line => line.split(/\s+/)[0]!.split(',')[0]!);
     } catch (error) {
       debugLog(`Error reading known_hosts file: ${errorMessage(error)}\n`);
       return [];

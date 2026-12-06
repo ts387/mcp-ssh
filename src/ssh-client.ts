@@ -14,8 +14,9 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { promisify } from 'node:util';
 import { realpathSync, readlinkSync, mkdtempSync, rmSync } from 'node:fs';
 import { writeFile, chmod } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { join, resolve, sep, dirname } from 'node:path';
+import { homedir, tmpdir, constants as osConstants } from 'node:os';
+import { join, resolve, sep, dirname, posix, win32 } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 import { SSHConfigParser } from './ssh-config-parser.js';
 import { hostMatchesAlias } from './config-values.js';
@@ -27,12 +28,15 @@ import type {
   HostInfo,
   SafeHostInfo,
   SpawnEnv,
+  TransferResult,
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT_SIZE = 10 * 1024 * 1024; // 10MB limit
 const DEFAULT_TIMEOUT = 30000;
+/** scp gets longer than a command by default: large files legitimately take minutes. */
+const DEFAULT_TRANSFER_TIMEOUT = 300000;
 /** Upper bound when following a symlink chain, so a link loop cannot hang the check. */
 const MAX_SYMLINK_HOPS = 16;
 const STRICT_HOST_KEY_CHECKING = ['-o', 'StrictHostKeyChecking=accept-new'];
@@ -119,6 +123,31 @@ export class SSHClient {
   }
 
   /**
+   * Turn `localPath` into the exact absolute path scp will be given.
+   *
+   * scp runs without a shell, so it never expands `~`: `~/Downloads/x` used to
+   * create a directory literally named `~`. And a relative path resolved
+   * against the MCP server's working directory, which the user does not choose
+   * and usually cannot see (Claude Desktop starts servers in `/`). So expand a
+   * leading `~` here and refuse anything that is still relative, rather than
+   * guess what it was meant to be relative to.
+   */
+  _resolveLocalPath(localPath: unknown): string {
+    this._assertLocalPath(localPath);
+    const expanded = /^~(?=$|[\\/])/.test(localPath)
+      ? join(homedir(), localPath.slice(1))
+      : localPath;
+    const absolute = isWindows ? win32.isAbsolute(expanded) : posix.isAbsolute(expanded);
+    if (!absolute) {
+      throw new Error(
+        `Invalid localPath: ${localPath} is relative. Give an absolute path or one starting with ~/ ` +
+        `(a relative path would resolve against the MCP server's working directory).`
+      );
+    }
+    return expanded;
+  }
+
+  /**
    * Reject a download destination inside the user's SSH directory.
    *
    * `~/.ssh/config` is the trust base of this whole product: it *is* the host
@@ -144,15 +173,9 @@ export class SSHClient {
     const sshDir = join(homedir(), '.ssh');
     // resolve() makes it absolute and collapses '..'; realpath resolves symlinks
     // on whatever part of the path already exists, so a link into ~/.ssh cannot
-    // launder the destination.
-    // Expand a leading '~' for the check only. We spawn without a shell, so scp
-    // would take it literally — but a caller writing '~/.ssh/config' clearly
-    // means the SSH directory, and treating it as a plain directory name would
-    // let the guard be sidestepped by spelling.
-    const expanded = /^~(?=$|[\\/])/.test(localPath)
-      ? join(homedir(), localPath.slice(1))
-      : localPath;
-    const target = realpathish(resolve(expanded));
+    // launder the destination. A leading '~' has already been expanded by
+    // _resolveLocalPath(), so the path checked here is the one scp receives.
+    const target = realpathish(resolve(localPath));
     const dir = realpathish(sshDir);
 
     // macOS and Windows are case-insensitive and realpath does not canonicalise
@@ -298,48 +321,49 @@ export class SSHClient {
         spawnOptions,
       );
 
-      let stdout = '';
-      let stderr = '';
+      const stdout = new OutputCollector('\n[Output truncated - exceeded 10MB limit]');
+      const stderr = new OutputCollector('\n[Stderr truncated - exceeded 10MB limit]');
       let killed = false;
-      let stdoutTruncated = false;
-      let stderrTruncated = false;
 
       const timer = setTimeout(() => {
         killed = true;
         child.kill('SIGTERM');
       }, timeout);
 
-      child.stdout?.on('data', (data: Buffer) => {
-        if (stdout.length < MAX_OUTPUT_SIZE) {
-          stdout += data.toString();
-        } else if (!stdoutTruncated) {
-          stdoutTruncated = true;
-          stdout += '\n[Output truncated - exceeded 10MB limit]';
-        }
-      });
+      child.stdout?.on('data', (data: Buffer) => { stdout.write(data); });
+      child.stderr?.on('data', (data: Buffer) => { stderr.write(data); });
 
-      child.stderr?.on('data', (data: Buffer) => {
-        if (stderr.length < MAX_OUTPUT_SIZE) {
-          stderr += data.toString();
-        } else if (!stderrTruncated) {
-          stderrTruncated = true;
-          stderr += '\n[Stderr truncated - exceeded 10MB limit]';
-        }
-      });
-
-      child.on('close', (code: number | null) => {
+      child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
         clearTimeout(timer);
-        resolve({
-          stdout,
-          stderr: killed ? `${stderr}\n[Command timed out]` : stderr,
-          code: killed ? 124 : (code ?? 0),
-        });
+        const err = stderr.text();
+        if (killed) {
+          // Killing the local client is not guaranteed to stop the remote
+          // command: that depends on the server and the connection. Say so,
+          // rather than let "timed out" read as "stopped".
+          resolve({
+            stdout: stdout.text(),
+            stderr: `${err}\n[Command timed out after ${String(timeout / 1000)} s. The local ssh ` +
+              'client was stopped, but the command may still be running on the remote host.]',
+            code: 124,
+          });
+        } else if (code === null) {
+          // ssh itself was killed by a signal. That is not success: report it the
+          // way a shell would (128 + signal number).
+          const signum = signal ? osConstants.signals[signal] : 0;
+          resolve({
+            stdout: stdout.text(),
+            stderr: `${err}\n[ssh was terminated by ${signal ?? 'a signal'}]`,
+            code: 128 + signum,
+          });
+        } else {
+          resolve({ stdout: stdout.text(), stderr: err, code });
+        }
       });
 
       child.on('error', (error: Error) => {
         clearTimeout(timer);
         debugLog(`Error executing command on ${hostAlias}: ${error.message}\n`);
-        resolve({ stdout, stderr: error.message, code: 1 });
+        resolve({ stdout: stdout.text(), stderr: error.message, code: 1 });
       });
     });
   }
@@ -370,65 +394,89 @@ export class SSHClient {
     }
   }
 
-  async uploadFile(hostAlias: string, localPath: string, remotePath: string): Promise<boolean> {
+  async uploadFile(
+    hostAlias: string,
+    localPath: string,
+    remotePath: string,
+    options: { timeout?: number } = {},
+  ): Promise<TransferResult> {
     return this._scp(
       hostAlias,
       localPath,
-      [localPath, `${scpHost(hostAlias)}:${remotePath}`],
-      `Executing: scp ${localPath} ${hostAlias}:${remotePath}\n`,
+      local => [local, `${scpHost(hostAlias)}:${remotePath}`],
       `Error uploading file to ${hostAlias}`,
+      options,
     );
   }
 
-  async downloadFile(hostAlias: string, remotePath: string, localPath: string): Promise<boolean> {
+  async downloadFile(
+    hostAlias: string,
+    remotePath: string,
+    localPath: string,
+    options: { timeout?: number } = {},
+  ): Promise<TransferResult> {
     return this._scp(
       hostAlias,
       localPath,
-      [`${scpHost(hostAlias)}:${remotePath}`, localPath],
-      `Executing: scp ${hostAlias}:${remotePath} ${localPath}\n`,
+      local => [`${scpHost(hostAlias)}:${remotePath}`, local],
       `Error downloading file from ${hostAlias}`,
+      options,
       // localPath is the destination here: guard the SSH directory against writes.
       true,
     );
   }
 
-  /** Shared body of uploadFile/downloadFile — they differ only in argument order. */
+  /**
+   * Shared body of uploadFile/downloadFile — they differ only in argument order.
+   * The error text goes back to the caller: a bare `success: false` left the
+   * model (and the user) guessing between a timeout, a missing file and a
+   * refused path.
+   */
   private async _scp(
     hostAlias: string,
     localPath: string,
-    paths: [string, string],
-    logLine: string,
+    buildPaths: (local: string) => [string, string],
     errorPrefix: string,
+    options: { timeout?: number },
     localPathIsDestination = false,
-  ): Promise<boolean> {
+  ): Promise<TransferResult> {
+    // `||` for the same reason as in runRemoteCommand: 0 means "not specified".
+    const timeout = options.timeout || DEFAULT_TRANSFER_TIMEOUT;
     try {
       this._assertSafeHostAlias(hostAlias);
       // Validate before the known-host lookup: a remote spec in localPath must
       // be rejected outright, not merely because the alias happens to be unknown.
-      this._assertLocalPath(localPath);
-      if (localPathIsDestination) this._assertNotSshDirectory(localPath);
+      const local = this._resolveLocalPath(localPath);
+      if (localPathIsDestination) this._assertNotSshDirectory(local);
       await this._assertKnownHostAlias(hostAlias);
-      debugLog(logLine);
+      const paths = buildPaths(local);
+      debugLog(`Executing: scp ${paths.join(' ')}\n`);
 
       const passwordEnv = await this.buildSpawnEnv(hostAlias);
-      const options: Record<string, unknown> = { timeout: 60000, windowsHide: true, shell: false };
-      if (passwordEnv) options['env'] = passwordEnv;
+      const execOptions: Record<string, unknown> = { timeout, windowsHide: true, shell: false };
+      if (passwordEnv) execOptions['env'] = passwordEnv;
 
-      await this._execFileAsync(SCP_BIN, [...STRICT_HOST_KEY_CHECKING, '--', ...paths], options);
-      return true;
+      await this._execFileAsync(SCP_BIN, [...STRICT_HOST_KEY_CHECKING, '--', ...paths], execOptions);
+      return { success: true };
     } catch (error) {
-      debugLog(`${errorPrefix}: ${errorMessage(error)}\n`);
-      return false;
+      const message = transferErrorMessage(error, timeout);
+      debugLog(`${errorPrefix}: ${message}\n`);
+      return { success: false, error: message };
     }
   }
 
-  async runCommandBatch(hostAlias: string, commands: string[]): Promise<BatchResult> {
+  async runCommandBatch(
+    hostAlias: string,
+    commands: string[],
+    options: { timeout?: number } = {},
+  ): Promise<BatchResult> {
     try {
       const results: CommandResult[] = [];
       let success = true;
 
       for (const command of commands) {
-        const result = await this.runRemoteCommand(hostAlias, command);
+        // Each command gets the same per-command timeout runRemoteCommand would.
+        const result = await this.runRemoteCommand(hostAlias, command, options);
         results.push(result);
 
         // Keep going on failure — the caller sees every result
@@ -509,4 +557,49 @@ function stripUserPrefix(hostAlias: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Accumulates one output stream up to MAX_OUTPUT_SIZE. Decoding goes through a
+ * StringDecoder because pipe chunks split anywhere: a per-chunk toString() turns
+ * a multi-byte character that straddles two chunks into two U+FFFD.
+ */
+class OutputCollector {
+  private readonly decoder = new StringDecoder('utf8');
+  private value = '';
+  private truncated = false;
+
+  constructor(private readonly marker: string) {}
+
+  write(chunk: Buffer): void {
+    if (this.value.length < MAX_OUTPUT_SIZE) {
+      this.value += this.decoder.write(chunk);
+    } else if (!this.truncated) {
+      this.truncated = true;
+      this.value += this.marker;
+    }
+  }
+
+  /** The collected text, including any bytes the decoder was still holding. */
+  text(): string {
+    return this.truncated ? this.value : this.value + this.decoder.end();
+  }
+}
+
+/**
+ * What went wrong in an scp call, in words a user can act on. execFile's own
+ * message starts with the full command line; scp's stderr is the useful part.
+ */
+function transferErrorMessage(error: unknown, timeout: number): string {
+  if (error instanceof Error) {
+    const exec = error as Error & { killed?: boolean; stderr?: unknown };
+    if (exec.killed) {
+      return `scp timed out after ${String(timeout / 1000)} s and was stopped. ` +
+        'A partial file may be left at the destination. Pass a larger timeout for big files.';
+    }
+    if (typeof exec.stderr === 'string' && exec.stderr.trim() !== '') {
+      return exec.stderr.trim();
+    }
+  }
+  return errorMessage(error);
 }

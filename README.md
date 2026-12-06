@@ -96,9 +96,9 @@ The agent provides the following MCP tools:
 2. **runRemoteCommand(hostAlias, command)** - Executes a command on a remote host using `ssh`
 3. **getHostInfo(hostAlias)** - Returns detailed configuration for a specific host
 4. **checkConnectivity(hostAlias)** - Tests SSH connectivity to a host
-5. **uploadFile(hostAlias, localPath, remotePath)** - Uploads a file to the remote host using `scp`
-6. **downloadFile(hostAlias, remotePath, localPath)** - Downloads a file from the remote host using `scp`
-7. **runCommandBatch(hostAlias, commands)** - Executes multiple commands sequentially
+5. **uploadFile(hostAlias, localPath, remotePath, timeout?)** - Uploads a file to the remote host using `scp`. `localPath` must be absolute or start with `~/`; returns `{ success, error? }`
+6. **downloadFile(hostAlias, remotePath, localPath, timeout?)** - Downloads a file from the remote host using `scp`. `localPath` must be absolute or start with `~/`; returns `{ success, error? }`
+7. **runCommandBatch(hostAlias, commands, timeout?)** - Executes multiple commands sequentially; `timeout` applies to each command
 
 ## Configuration Examples
 
